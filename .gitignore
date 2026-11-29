@@ -12,6 +12,9 @@ captures/
 # Build output committed by mistake
 *.apk
 
+# Local release artifacts produced by build-release.sh
+dist/
+
 # Signing material must never be committed. The app is signed at build time from a
 # keystore outside the repository (see app/build.gradle.kts).
 *.jks
