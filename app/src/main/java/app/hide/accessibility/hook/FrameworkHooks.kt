@@ -20,7 +20,6 @@
 
 package app.hide.accessibility.hook
 
-import android.accessibilityservice.AccessibilityServiceInfo
 import android.os.BaseBundle
 import android.os.Bundle
 import android.os.Parcel
@@ -59,9 +58,6 @@ class FrameworkHooks(
 
     private val tag = "${Const.TAG}.Hooks"
 
-    /** GET_secure 的探测日志只打前 3 条，避免刷 log */
-    private val probeBudget = AtomicInteger(3)
-
     /**
      * hook 体是否真的被调用过的心跳计数。
      *
@@ -71,9 +67,6 @@ class FrameworkHooks(
      *
      * 因此每个 hook 体入口都记一条（各限前几条），把"没装"和"装了但没被调用"分开。
      */
-    private val addClientBudget = AtomicInteger(5)
-    private val serviceListBudget = AtomicInteger(5)
-    private val transportBudget = AtomicInteger(8)
     private val providerBudget = AtomicInteger(8)
     private val txnBudget = AtomicInteger(12)
 
@@ -90,7 +83,6 @@ class FrameworkHooks(
     fun install(): String {
         val a11y = hookAccessibilityManagerService()
         val txn = hookAccessibilityTransactions()
-        val transport = hookContentProviderTransport()
         val probe = hookDumpProbe()
 
         // 关键诊断：如果这里解析到的类不是 system_server 真正在用的那一份
@@ -98,11 +90,7 @@ class FrameworkHooks(
         // 表现就是"注册成功但永不触发"。
         logLoader(findClass("android.content.ContentProvider\$Transport"))
 
-        // 反优化必须放在挂完 hook 之后：框架会在 hook 生效时把目标标记为"不可优化"，
-        // 此时再退回解释执行，才不会被下一次 JIT 立刻编译回去。
-        deoptimizeCallers()
-
-        val note = "accessibility=$a11y\ntxn=$txn\ntransport=$transport\ndump=$probe"
+        val note = "accessibility=$a11y\ntxn=$txn\ndump=$probe"
         installedNote = note.replace('\n', ';')
         return note
     }
@@ -218,54 +206,24 @@ class FrameworkHooks(
     private fun hookAccessibilityManagerService(): String {
         val clazz = findAmsClass()
         if (clazz == null) {
-            ModuleLog.e(tag, "AccessibilityManagerService not found; hooks NOT installed")
+            ModuleLog.w(tag, "AccessibilityManagerService not reachable; relying on Stub#onTransact only")
             return "AMS: class not found"
         }
         return installAccessibilityHooks(clazz)
     }
 
+    /**
+     * AMS 侧只做**可达性诊断**，不再挂方法级 hook。
+     *
+     * 这里曾经挂着 `addClient` / `getEnabledAccessibilityServiceList` 两个方法级 hook，
+     * 实测命中数恒为 0：它们被 AOT 内联进 `IAccessibilityManager$Stub.onTransact`，
+     * 而为了这两个不生效的 hook 要把 AMS 整类反优化，代价是每次无障碍调用都退回解释执行。
+     * 真正生效的是事务层（见 [hookAccessibilityTransactions]），这里只留一条日志，
+     * 方便判断"AMS 类能不能拿到"。
+     */
     private fun installAccessibilityHooks(clazz: Class<*>): String {
-        if (!hookedAmsClasses.add(clazz)) return "already hooked"
-        val results = mutableListOf<String>()
-
-        // addClient(IAccessibilityManagerClient client, int userId) -> long
-        results += hookMethod(
-            clazz, "addClient",
-            paramCount = 2,
-            accept = { types -> types[0].name == "android.view.accessibility.IAccessibilityManagerClient" && isInt(types[1]) },
-        ) { chain ->
-            if (bump(addClientBudget)) {
-                ModuleLog.i(tag, "addClient entered: uid=${runCatching { android.os.Binder.getCallingUid() }.getOrNull()}")
-            }
-            val caller = blockedCallerOrNull()
-            if (caller != null) {
-                Diagnostics.reportFirstHit(caller, "addClient")
-                ModuleLog.i(tag, "masked for $caller: addClient -> 0L")
-                0L
-            } else {
-                chain.proceed()
-            }
-        }
-
-        // getEnabledAccessibilityServiceList(int feedbackType, int userId) -> List<AccessibilityServiceInfo>
-        results += hookMethod(
-            clazz, "getEnabledAccessibilityServiceList",
-            paramCount = 2,
-            accept = { types -> isInt(types[0]) && isInt(types[1]) },
-        ) { chain ->
-            if (bump(serviceListBudget)) {
-                ModuleLog.i(tag, "getEnabledAccessibilityServiceList entered: uid=${runCatching { android.os.Binder.getCallingUid() }.getOrNull()}")
-            }
-            val caller = blockedCallerOrNull()
-            if (caller != null) {
-                Diagnostics.reportFirstHit(caller, "getEnabledAccessibilityServiceList")
-                ModuleLog.i(tag, "masked for $caller: getEnabledAccessibilityServiceList -> []")
-                emptyList<AccessibilityServiceInfo>()
-            } else {
-                chain.proceed()
-            }
-        }
-        return results.joinToString(",")
+        if (!hookedAmsClasses.add(clazz)) return "already checked"
+        return "AMS reachable: ${clazz.name}"
     }
 
     // ------------------------------------------------------------ Binder 事务层（真正生效的一层）
@@ -307,10 +265,7 @@ class FrameworkHooks(
         }
 
         val all = transactionCodes(stub)
-        ModuleLog.i(
-            tag,
-            "a11y transaction codes: " + all.entries.joinToString { "${it.value}->${it.key}" },
-        )
+        ModuleLog.i(tag, "a11y transaction codes: " + all.entries.joinToString { "${it.value}->${it.key}" })
 
         // code -> 应答里的结果是 long（addClient）还是空列表（两个 list 接口）
         val codes = LinkedHashMap<Int, Boolean>()
@@ -353,7 +308,9 @@ class FrameworkHooks(
             reply.writeInt(0)
             if (returnsLong) reply.writeLong(0L) else reply.writeInt(0)
 
-            ModuleLog.i(tag, "masked for $caller: a11y txn $code -> ${if (returnsLong) "0L" else "[]"}")
+            logMask("txn:$caller:$code") {
+                "masked for $caller: a11y txn $code -> ${if (returnsLong) "0L" else "[]"}"
+            }
             Diagnostics.reportFirstHit(caller, "a11y.onTransact($code)")
             true
         }
@@ -399,82 +356,13 @@ class FrameworkHooks(
 
     // ------------------------------------------------------------ Settings.Secure 读取路径
 
-    private fun hookContentProviderTransport(): String {
-        val clazz = findClass("android.content.ContentProvider\$Transport")
-        if (clazz == null) {
-            ModuleLog.e(tag, "ContentProvider\$Transport not found; Settings.Secure hook NOT installed")
-            return "Transport: class not found"
-        }
-        val candidates = clazz.declaredMethods.filter { it.name == "call" && it.returnType == Bundle::class.java }
-        if (candidates.isEmpty()) {
-            ModuleLog.e(tag, "ContentProvider\$Transport#call not found")
-            return "Transport: no call()"
-        }
-        ModuleLog.i(tag, "Transport#call candidates: " + candidates.joinToString { signatureOf(it) })
-        val hooked = mutableListOf<String>()
-        candidates.forEach { method ->
-            if (method.parameterTypes.none { it == String::class.java }) return@forEach
-            if (hookExecutable(method) { chain -> onSettingsCall(chain) }) hooked += signatureOf(method)
-        }
-        return if (hooked.isEmpty()) "Transport: hook failed" else "Transport: " + hooked.joinToString(",")
-    }
-
-    /**
-     * `Transport#call` 的 after 逻辑。
-     *
-     * 参数形状有两种（Android 10 起多了 AttributionSource）：
-     *   call(AttributionSource, String authority, String method, String arg, Bundle extras)  -> 6 参含 this
-     *   call(String authority, String method, String arg, Bundle extras)                      -> 5 参含 this
-     * 不靠位置硬猜，直接从 `chain.args` 里按类型取第一个 String 当 authority、第二个当 method、
-     * 第三个当 arg。
-     *
-     * 自检探针（[Const.PROBE_KEY]）在**调用原实现之前**就返回：那个 key 在系统设置里并不存在，
-     * 让 SettingsProvider 去查一个不存在的键，行为随 ROM 而异（可能直接抛异常），没必要冒这个险。
-     */
-    private fun onSettingsCall(chain: XposedInterface.Chain): Any? {
-        runCatching { ensureAmsHooksFromRuntime() }
-
-        val strings = chain.args.filterIsInstance<String>()
-        if (bump(transportBudget)) {
-            ModuleLog.i(tag, "Transport#call entered: strings=$strings")
-        }
-        if (strings.size >= 3 && strings[0] == SETTINGS_AUTHORITY && strings[1] == CALL_METHOD_GET_SECURE) {
-            val key = strings[2]
-            if (key == Const.PROBE_KEY && isModuleCaller()) {
-                // 顺手按最新内容重读一次配置：框架的变更通知不保证送到被注入的进程，
-                // 模块 App 每次问探针就是一次"请按现在的配置重新判定"的机会。
-                runCatching { ConfigStore.forceReload() }
-                return probeBundle()
-            }
-        }
-
-        val result = chain.proceed()
-        if (strings.size < 3) return result
-        val authority = strings[0]
-        val method = strings[1]
-        val key = strings[2]
-        if (authority != SETTINGS_AUTHORITY || method != CALL_METHOD_GET_SECURE) return result
-
-        val bundle = result as? Bundle ?: return result
-        val replacement = replacementFor(key) ?: return result
-
-        val caller = blockedCallerOrNull()
-        if (probeBudget.getAndUpdate { if (it > 0) it - 1 else it } > 0) {
-            ModuleLog.i(tag, "GET_secure key=$key caller=${CallerGuard.lastCaller ?: "?"} blocked=${caller != null}")
-        }
-        if (caller == null) return result
-
-        patch(bundle, replacement)
-        Diagnostics.reportFirstHit(caller, "GET_secure($key)")
-        return bundle
-    }
-
     /**
      * `SettingsProvider#call(String method, String arg, Bundle extras)` 的拦截逻辑。
      *
-     * 与 [onSettingsCall] 是同一件事的两个层次：Transport 是 binder 外壳（可能被内联），
-     * 这里是 provider 的实现本体（一定会被调用）。两层都挂着也不会重复生效——
-     * 谁先命中就把 value 改掉，另一层看到的已经是改好的值，写入是幂等的。
+     * 这是设置读取**唯一**的拦截点。曾经还挂过 `ContentProvider$Transport#call` 做上层
+     * 兜底，后来去掉了：那个方法是 `ContentProviderNative.onTransact` 的内联目标，实测
+     * 命中数恒为 0，而为了它把 `Transport` 整类 29 个方法反优化，等于让全设备的每次
+     * ContentProvider 访问都退回解释执行。留着一个不生效的 hook 还付性能代价，没有意义。
      */
     private fun onProviderCall(chain: XposedInterface.Chain): Any? {
         // 这里是全模块最靠得住的"系统已经跑起来了"的信号（provider 每秒都在被调用），
@@ -500,7 +388,7 @@ class FrameworkHooks(
         val caller = blockedCallerOrNull() ?: return result
         val bundle = result as? Bundle ?: return result
         patch(bundle, replacement)
-        ModuleLog.i(tag, "masked for $caller: $key -> \"$replacement\"")
+        logMask("settings:$caller:$key") { "masked for $caller: $key -> \"$replacement\"" }
         Diagnostics.reportFirstHit(caller, "GET_secure($key)")
         return bundle
     }
@@ -561,24 +449,6 @@ class FrameworkHooks(
         return if (ok) "ok" else "FAILED"
     }
 
-    /**
-     * 把可能内联了目标方法的调用方整类反优化。
-     *
-     * 只列已知会调用被 hook 方法的那几个 binder 入口类，代价可控（每次开机一次），
-     * 又足以让"已经被 AOT 编译并内联"的旧调用点失效。
-     */
-    private fun deoptimizeCallers() {
-        CALLER_CLASSES.forEach { name ->
-            val clazz = findClass(name) ?: return@forEach
-            val methods = clazz.declaredMethods
-            var ok = 0
-            methods.forEach { m ->
-                if (runCatching { module.deoptimize(m) }.getOrDefault(false)) ok++
-            }
-            ModuleLog.i(tag, "deoptimized $name: $ok/${methods.size} method(s)")
-        }
-    }
-
     // ------------------------------------------------------------ 自检探针
 
     /**
@@ -625,22 +495,6 @@ class FrameworkHooks(
     private fun findClass(name: String): Class<*>? = runCatching { Class.forName(name, false, classLoader) }
         .onFailure { ModuleLog.w(tag, "Class.forName($name) failed: ${it.message}") }
         .getOrNull()
-
-    private inline fun hookMethod(
-        clazz: Class<*>,
-        name: String,
-        paramCount: Int,
-        accept: (Array<Class<*>>) -> Boolean,
-        crossinline body: (XposedInterface.Chain) -> Any?,
-    ): String {
-        val match = clazz.declaredMethods.firstOrNull { it.name == name && it.parameterCount == paramCount && accept(it.parameterTypes) }
-        if (match == null) {
-            ModuleLog.e(tag, "$name/$paramCount not found in ${clazz.name}; candidates: " +
-                clazz.declaredMethods.filter { it.name == name }.joinToString { signatureOf(it) })
-            return "$name:MISSING"
-        }
-        return if (hookExecutable(match) { body(it) }) "$name:ok" else "$name:FAILED"
-    }
 
     private fun hookExecutable(
         executable: Executable,
@@ -697,29 +551,35 @@ class FrameworkHooks(
     private fun bump(counter: AtomicInteger): Boolean =
         counter.getAndUpdate { if (it > 0) it - 1 else it } > 0
 
+    /**
+     * 命中日志的节流器。
+     *
+     * 被隐藏的应用很可能会高频轮询（有的检测器每次界面刷新都问一遍无障碍状态），
+     * 每命中去写一条日志既拖慢那次调用、也会把真正有用的行冲掉。同一个
+     * "调用方 + 目标" 组合每 [MASK_LOG_INTERVAL_MS] 最多一条。
+     */
+    private val lastMaskLogAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    private fun logMask(key: String, message: () -> String) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val prev = lastMaskLogAt[key]
+        if (prev != null && now - prev < MASK_LOG_INTERVAL_MS) return
+        lastMaskLogAt[key] = now
+        ModuleLog.i(tag, message())
+    }
+
     private companion object {
         const val AMS_CLASS = "com.android.server.accessibility.AccessibilityManagerService"
         const val A11Y_STUB_CLASS = "android.view.accessibility.IAccessibilityManager\$Stub"
         const val SETTINGS_PROVIDER_CLASS = "com.android.providers.settings.SettingsProvider"
 
-        /**
-         * 会调用被 hook 方法、且本身是 AOT 热点的 binder 入口。
-         *
-         * - `ContentProviderNative`：`onTransact` → `Transport#call`
-         * - `ContentProvider$Transport`：自身的其它方法也可能内联了 `call`
-         * - `IAccessibilityManager$Stub`：`onTransact` → `addClient` / `getEnabledAccessibilityServiceList`
-         */
-        val CALLER_CLASSES = arrayOf(
-            "android.content.ContentProviderNative",
-            "android.content.ContentProvider\$Transport",
-            "android.view.accessibility.IAccessibilityManager\$Stub",
-        )
-
-        const val SETTINGS_AUTHORITY = "settings"
         const val CALL_METHOD_GET_SECURE = "GET_secure"
         const val ENABLED_ACCESSIBILITY_SERVICES = "enabled_accessibility_services"
         const val ACCESSIBILITY_ENABLED = "accessibility_enabled"
         const val VALUE_KEY = "value"
         const val GENERATION_INDEX_KEY = "_generation_index"
+
+        /** 同一"调用方 + 目标"组合的命中日志最小间隔 */
+        const val MASK_LOG_INTERVAL_MS = 5_000L
     }
 }
