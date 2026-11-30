@@ -60,6 +60,16 @@ if [[ ! -f "$KEYSTORE" ]]; then
     exit 1
 fi
 
+# 本地构建的 versionCode：这个仓库是浅克隆（describe 拿不到 tag），
+# build.gradle.kts 会退化成返回「提交数」——可能比手机上已装的版本还小。
+# 那等于给系统装了个降级包：ColorOS 会把它当非法降级在开机时直接回滚删除，
+# 模块连数据目录一起消失（表现为"模块被卸载了"）。
+# 所以本地构建默认改用随时间单调递增的 versionCode（epoch 分钟数），
+# 需要精确控制时照旧用 -Phideaccessibility.versionCode=... 覆盖。
+if [[ "$*" != *"hideaccessibility.versionCode"* ]]; then
+    set -- "$@" "-Phideaccessibility.versionCode=$(( $(date +%s) / 60 ))"
+fi
+
 # Extra arguments are forwarded, e.g. ./build-release.sh --offline
 ./gradlew :app:assembleRelease --no-daemon \
     "-Phideaccessibility.storeFile=$KEYSTORE" \

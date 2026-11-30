@@ -29,6 +29,14 @@ object Const {
     const val MODULE_PACKAGE = "app.hide.accessibility"
 
     /**
+     * SettingsProvider 的包名。
+     *
+     * 它在 system_server 里以"包"的形式被加载（multi-threaded provider），
+     * `onPackageLoaded` 回调到达时才能拿到它自己的 classloader。
+     */
+    const val SETTINGS_PROVIDER_PACKAGE = "com.android.providers.settings"
+
+    /**
      * 配置组名。
      *
      * 被注入 system_server 的一侧用 `XposedService.getRemotePreferences(CONFIG_PREFS_NAME)` 读写；

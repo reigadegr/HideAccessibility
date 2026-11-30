@@ -41,6 +41,16 @@ import app.hide.accessibility.data.ConfigStore
  */
 class ModuleEntry : XposedModule() {
 
+    /**
+     * 保留 system_server 侧那一份 hook 安装器。
+     *
+     * `SettingsProvider` 不是开机早期就能挂的：它作为 `com.android.providers.settings`
+     * 这个"包"被加载时才拿到自己的 classloader，只能在 [onPackageLoaded] 里补挂。
+     * 所以这里要把实例存下来，而不是装完就丢。
+     */
+    @Volatile
+    private var hooks: FrameworkHooks? = null
+
     override fun onModuleLoaded(param: XposedModuleInterface.ModuleLoadedParam) {
         // 必须最先登记：下面这条日志就要写进框架日志。框架在每个被注入的进程都会回调，
         // 所以登记一定发生在任何 hook 日志之前。
@@ -59,7 +69,9 @@ class ModuleEntry : XposedModule() {
             ModuleLog.e(Const.TAG, "remote preferences unavailable")
         }
 
-        val hookResult = runCatching { FrameworkHooks(this, param.classLoader).install() }
+        val installer = FrameworkHooks(this, param.classLoader)
+        hooks = installer
+        val hookResult = runCatching { installer.install() }
             .onFailure { ModuleLog.e(Const.TAG, "install hooks failed", it) }
             .getOrElse { "install threw: ${it.javaClass.simpleName}: ${it.message}" }
 
@@ -67,9 +79,55 @@ class ModuleEntry : XposedModule() {
     }
 
     override fun onPackageLoaded(param: XposedModuleInterface.PackageLoadedParam) {
+        // 模块自己的进程：跑一次 hook 机制自测
+        if (param.packageName == Const.MODULE_PACKAGE) {
+            selfTest(param.defaultClassLoader)
+            return
+        }
+
+        // SettingsProvider 在 system_server 里以"包"的形式加载，这时才有它自己的
+        // classloader —— 也才是挂 `SettingsProvider#call` 的唯一正确时点。
+        if (param.packageName == Const.SETTINGS_PROVIDER_PACKAGE) {
+            val installer = hooks
+            if (installer == null) {
+                ModuleLog.w(Const.TAG, "onPackageLoaded(${param.packageName}) before system_server start; skipped")
+                return
+            }
+            val result = runCatching { installer.installSettingsProvider(param.defaultClassLoader) }
+                .onFailure { ModuleLog.e(Const.TAG, "install SettingsProvider hook failed", it) }
+                .getOrElse { "threw: ${it.javaClass.simpleName}: ${it.message}" }
+            ModuleLog.i(Const.TAG, "onPackageLoaded(${param.packageName}): $result")
+            return
+        }
+
         // 作用域只有 system，正常不会走到这里；
         // 万一用户把模块勾到了别的应用上，也不要产生任何副作用。
         ModuleLog.i(Const.TAG, "onPackageLoaded(${param.packageName}) ignored")
+    }
+
+    /**
+     * 自测：验证 libxposed 的 hook **在本机确实会执行到 hook 体**。
+     *
+     * "装上了"和"被执行了"是两件事。system_server 侧的 hook 只会在特定调用路径上触发，
+     * 一旦日志里只有 `hooked ...` 而没有命中记录，就分不清是"没装对"还是"没走到"。
+     * 把模块自己加进作用域，在它自己的进程里 hook 一个一定会被调用的方法（Activity#onCreate），
+     * 就能用一次"打开模块界面"换来确定的答案：
+     *
+     *  - 有 `SELFTEST ... fired` → hook 机制本身没问题，问题只出在 system_server 那侧；
+     *  - 只有 `SELFTEST ... installed` 而没有 fired → 连应用进程都不执行，说明是框架/API 层面的问题。
+     *
+     * 自测只打日志，不改任何行为。
+     */
+    private fun selfTest(classLoader: ClassLoader) {
+        runCatching {
+            val method = Class.forName("android.app.Activity", false, classLoader)
+                .getDeclaredMethod("onCreate", android.os.Bundle::class.java)
+            hook(method).intercept { chain ->
+                ModuleLog.i(Const.TAG, "SELFTEST activity#onCreate fired: hooks execute in this process")
+                chain.proceed()
+            }
+            ModuleLog.i(Const.TAG, "SELFTEST hook installed in ${android.os.Process.myPid()}")
+        }.onFailure { ModuleLog.e(Const.TAG, "SELFTEST hook failed", it) }
     }
 
     /**
