@@ -5,24 +5,34 @@ name: Release
 #   1. Push a tag        -> builds a signed APK and publishes it directly.
 #                           git tag v1.0.0 && git push origin v1.0.0
 #
-#   2. Run this workflow manually (Actions -> Release -> Run workflow) and give it a tag.
-#      Tick "draft" to publish a DRAFT release instead: the APK is built, signed and
-#      uploaded, but the release stays invisible to everyone else until you press
-#      "Publish release" on the GitHub release page. That is the way to review an
-#      artifact before making it public.
+#   2. Run this workflow manually (Actions -> Release -> Run workflow) on an
+#      EXISTING tag; that tag is what gets checked out and built. Tick "draft"
+#      to publish a DRAFT instead: built, signed, uploaded, but invisible to
+#      everyone else until you press "Publish release" on the GitHub release
+#      page. That is the way to review an artifact before making it public.
 #
-# Signing needs two repository secrets:
+# Signing needs no configuration and holds no secrets: the key is generated
+# inside the runner on every run (keytool), with a random password and a
+# subject that identifies nobody ("CN=release, OU=release, O=release, C=US").
+# Nothing about the publisher ends up in the APK, and there is no repository
+# secret to set up, leak, or rotate.
 #
-#   KEYSTORE_BASE64    base64 of your .jks file
-#                      ([Convert]::ToBase64String([IO.File]::ReadAllBytes("your.jks")))
-#   KEYSTORE_PASSWORD  the keystore password
+# The price of a throwaway key: every release is signed by a DIFFERENT
+# certificate, and Android refuses in-place updates across signatures --
+# installing a new release over an older one requires uninstalling first.
+# The day in-place upgrades matter, the key has to become persistent (a
+# repository secret); until then it is disposable by design.
 #
-# Without them this workflow fails on purpose: publishing an unsigned or debug-signed
-# release would be worse than not publishing at all. The regular Build workflow still
-# verifies compilation on every push without needing any secret.
+# Fail-closed note: app/build.gradle.kts treats signing as optional (an
+# unsigned build still succeeds, so the plain Build workflow can verify
+# compilation without secrets). The apksigner step below is the tripwire
+# that refuses to publish an unsigned APK from THIS workflow.
 #
-# The APK's versionName/versionCode are derived from git at build time (see
-# app/build.gradle.kts), so tagging v1.1.0 is enough -- there is no version to bump by hand.
+# Version: versionName comes from the tag via `git describe` (fetch-depth: 0
+# below keeps that working). versionCode is epoch minutes -- the same policy
+# as build-release.sh -- because the git fallback (commit count) is smaller
+# than any locally built epoch-minute versionCode, and ColorOS rolls a
+# "downgrade" back at boot, deleting the app's data directory along with it.
 
 on:
   push:
@@ -31,7 +41,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Tag to publish (e.g. v1.0.0)'
+        description: 'Existing tag to publish (e.g. v1.0.0)'
         required: true
       draft:
         description: 'Create as a draft release (review before publishing)'
@@ -46,44 +56,55 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      # fetch-depth: 0 + fetch-tags: true are required, not cosmetic.
-      # app/build.gradle.kts derives versionName from `git describe --tags` and versionCode
-      # from `git rev-list --count HEAD`. The default checkout is a depth-1 shallow clone
-      # with no tags, which silently produced versionName="<commit-hash>" and versionCode=1
-      # in the built APK -- a v1.0.1 release would have shipped labelled "56e1b87".
+      # What gets built must be what gets published. On a manual run the default
+      # checkout would silently build the branch HEAD and release it under the
+      # tag's name, so the tag and the APK's version could disagree.
+      # fetch-depth: 0 + fetch-tags: true keep `git describe` working
+      # (versionName derivation in app/build.gradle.kts).
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           fetch-tags: true
+          ref: ${{ github.event.inputs.tag || github.ref }}
 
-      - name: Set up JDK 17
+      # JDK 21: the toolchain AGP 9.x requires and the one the local release
+      # build is verified with (build-release.sh pins java-21).
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
 
-      - name: Restore signing keystore
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+      # $RUNNER_TEMP, not the workspace: the keystore never sits inside the
+      # repository checkout, not even for the length of one job.
+      - name: Generate a throwaway signing key
         run: |
-          if [ -z "$KEYSTORE_BASE64" ]; then
-            echo "::error::KEYSTORE_BASE64 secret is not set; refusing to publish an unsigned release."
-            exit 1
-          fi
-          echo "$KEYSTORE_BASE64" | base64 -d > "$GITHUB_WORKSPACE/release.keystore"
-          ls -l "$GITHUB_WORKSPACE/release.keystore"
+          set -euo pipefail
+          KEYSTORE_PASSWORD="$(openssl rand -hex 24)"
+          echo "::add-mask::$KEYSTORE_PASSWORD"
+          keytool -genkeypair \
+            -keystore "$RUNNER_TEMP/release.keystore" \
+            -storetype PKCS12 \
+            -alias release \
+            -keyalg RSA -keysize 4096 \
+            -validity 36500 \
+            -storepass "$KEYSTORE_PASSWORD" -keypass "$KEYSTORE_PASSWORD" \
+            -dname "CN=release, OU=release, O=release, C=US"
+          echo "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      # versionCode = epoch minutes: see the header comment. build.gradle.kts
+      # reuses storePassword as the key password, and PKCS12 requires the two
+      # to match anyway -- one password is all the keystore has.
       - name: Build signed release APK
-        env:
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
         run: |
           ./gradlew --no-daemon --stacktrace assembleRelease \
-            -Phideaccessibility.storeFile="$GITHUB_WORKSPACE/release.keystore" \
-            -Phideaccessibility.storePassword="$KEYSTORE_PASSWORD" \
-            -Phideaccessibility.keyAlias=hideaccessibility
+            "-Phideaccessibility.storeFile=$RUNNER_TEMP/release.keystore" \
+            "-Phideaccessibility.storePassword=$KEYSTORE_PASSWORD" \
+            "-Phideaccessibility.keyAlias=release" \
+            "-Phideaccessibility.versionCode=$(( $(date +%s) / 60 ))"
 
       - name: Show the version that went into the APK
         run: |
@@ -91,17 +112,29 @@ jobs:
           AAPT2=$(find "$ANDROID_HOME/build-tools" -name aapt2 -type f | sort -V | tail -n1)
           "$AAPT2" dump badging "$APK" | grep '^package:'
 
-      - name: Verify the APK is signed with the release key
+      # --print-certs doubles as the anonymity check: what it prints
+      # (CN=release, ...) is everything the signature says about the signer.
+      - name: Verify the APK is signed (the unsigned-build tripwire)
         run: |
           APK=$(ls app/build/outputs/apk/release/*.apk | head -n1)
           "$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n1)/apksigner" \
             verify --print-certs "$APK"
 
+      # No generated release notes: they quote commit authors and pull-request
+      # contributors, which is exactly the kind of publisher-identifying
+      # information this workflow exists to keep out. The body says what a
+      # downloader needs to know instead.
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}
           name: ${{ github.event.inputs.tag || github.ref_name }}
           draft: ${{ github.event.inputs.draft == 'true' }}
-          generate_release_notes: true
+          generate_release_notes: false
+          body: |
+            Automated release build.
+
+            The APK is signed with an ephemeral, per-run key: Android will not
+            install it as an update over any earlier build. Uninstall the old
+            version before installing this one.
           files: app/build/outputs/apk/release/*.apk
