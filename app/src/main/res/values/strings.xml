@@ -49,10 +49,10 @@
          proves the framework service is reachable. -->
     <string name="probe_no_answer">No answer from system_server.\n\nThis means the module\'s Settings hook is not running there: either the module was not loaded (installing or updating the APK requires a reboot), or the hook failed to install.\n\nTap “Copy diagnostics” below and send the text to the developer.</string>
     <!-- One hook per line, each followed by what that hook actually does, so a user who has
-         never heard of addClient can still tell which layer failed to install. -->
-    <string name="probe_hook_add_client">addClient: %1$s — an app registering an accessibility client is told “accessibility is off”</string>
-    <string name="probe_hook_service_list">getEnabledAccessibilityServiceList: %1$s — an app asking which services are enabled gets an empty list</string>
-    <string name="probe_hook_transport">Transport.call: %1$s — an app reading Settings.Secure gets its values rewritten</string>
+         never heard of onTransact can still tell which layer failed to install. -->
+    <string name="probe_hook_txn">Stub#onTransact: %1$s — every accessibility query passes through here; hidden apps are told “accessibility is off, nothing enabled”</string>
+    <string name="probe_hook_settings">SettingsProvider#call: %1$s — an app reading Settings.Secure gets its values rewritten</string>
+    <string name="probe_hook_dump">AMS#dump probe: %1$s — log-only; proves hook bodies actually run inside system_server</string>
     <string name="hook_status_ok">installed</string>
     <string name="hook_status_missing">method not found</string>
     <string name="hook_status_failed">install failed</string>

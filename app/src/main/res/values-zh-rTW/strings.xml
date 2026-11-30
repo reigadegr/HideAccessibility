@@ -46,10 +46,10 @@
          要嘛模組沒被載入（安裝/更新 APK 後需要重新啟動手機），要嘛 hook 安裝失敗。 -->
     <string name="probe_no_answer">system_server 側沒有任何回應。\n\n這代表模組在 system_server 裡的那條 Settings hook 沒有在跑：要嘛模組沒被載入（安裝或更新 APK 後需要重新啟動手機），要嘛 hook 安裝失敗。\n\n請點下面的「複製診斷資訊」把文字傳給開發者。</string>
     <!-- 一個 hook 一行，後面直接寫這個 hook 是幹什麼的：
-         即使不知道 addClient 是什麼，也能看出是哪一層沒裝上。 -->
-    <string name="probe_hook_add_client">addClient: %1$s — 應用程式註冊無障礙用戶端時，系統會回「無障礙沒開」</string>
-    <string name="probe_hook_service_list">getEnabledAccessibilityServiceList: %1$s — 應用程式查「已啟用哪些無障礙服務」時回空清單</string>
-    <string name="probe_hook_transport">Transport.call: %1$s — 應用程式讀 Settings.Secure 時把回傳值改掉</string>
+         即使不知道 onTransact 是什麼，也能看出是哪一層沒裝上。 -->
+    <string name="probe_hook_txn">Stub#onTransact: %1$s — 所有無障礙詢問的必經入口；被隱藏的應用程式拿到「無障礙沒開、沒有已啟用服務」</string>
+    <string name="probe_hook_settings">SettingsProvider#call: %1$s — 應用程式讀 Settings.Secure 時把回傳值改掉</string>
+    <string name="probe_hook_dump">AMS#dump 探針: %1$s — 只打日誌，證明 hook 會在 system_server 裡執行</string>
     <string name="hook_status_ok">已裝上</string>
     <string name="hook_status_missing">方法沒找到</string>
     <string name="hook_status_failed">安裝失敗</string>

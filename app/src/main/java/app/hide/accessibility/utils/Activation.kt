@@ -269,8 +269,8 @@ object Activation {
      * 刻意**不用** `Settings.Secure.getString`：那条路在应用进程里有一层 `NameValueCache`，
      * 一旦某次读到真值就会连同 generation 一起缓存下来；之后即使把本应用加进隐藏列表，
      * 读到的仍是缓存里的真值——自检会因此误判成"hook 没生效"，界面也会一直显示旧读数。
-     * `ContentResolver.call` 每次都真的跨进程问一次（走的正是模块在 system_server 里拦的
-     * 那条 `ContentProvider$Transport#call`），拿到的就是拦不拦之后的当前值。
+ * `ContentResolver.call` 每次都真的跨进程问一次（走的正是模块在 system_server 里拦的
+ * 那条 `SettingsProvider#call`），拿到的就是拦不拦之后的当前值。
      *
      * 直连要是拿不到（极少数 ROM 的 SETTINGS 提供者不接受这种调用），退回常规读法：
      * 那时读数可能命中进程内缓存，但至少不会让整块读数变成 `<null>`。
@@ -300,7 +300,7 @@ object Activation {
      * 问一次 system_server 侧的 hook：你在不在、当前生效的隐藏列表是什么。
      *
      * 返回 null = **没有任何 hook 回答这次询问**：模块没被注入 system_server，或者 hook 没装上。
-     * 这条通道（[Const.PROBE_KEY]）只在 system_server 的 `Transport#call` hook 里被认领，
+     * 这条通道（[Const.PROBE_KEY]）只在 system_server 的 `SettingsProvider#call` hook 里被认领，
      * 所以"有回答"就等价于"那个 hook 确实在跑"。
      *
      * 存在的理由见 [Const.PROBE_KEY]：界面上的勾选来自 App 侧的读取，真正执行拦截的列表在
@@ -320,7 +320,7 @@ object Activation {
      * 这样标题、状态行、诊断文本都能用同一份结论，不必各自去截字符串。
      *
      * [answered] 为 false 是"模块看起来已激活、实际却没生效"最直接的信号：它说明
-     * system_server 里那条 `Transport#call` hook 没在跑——模块没被加载，或 hook 没装上。
+     * system_server 里那条 `SettingsProvider#call` hook 没在跑——模块没被加载，或 hook 没装上。
      * 这与"模块 App 能不能连上框架服务"是两条独立的链路（见 [Activation.state] 的说明）。
      */
     data class ProbeReport(
@@ -328,7 +328,7 @@ object Activation {
         val answered: Boolean,
         /** 原始回答，供"复制诊断信息"原样带出 */
         val raw: String?,
-        /** 每个 hook 的安装结果，分号分隔，例如 `AMS:addClient:ok,...;Transport:ok` */
+        /** 每个 hook 的安装结果，分号分隔，例如 `accessibility=…;txn=Stub#onTransact ok(2);settings=SettingsProvider#call ok;dump=ok` */
         val hook: String?,
         /** system_server 的 pid */
         val pid: Int?,
@@ -353,33 +353,30 @@ object Activation {
                     !text.contains("MISSING") &&
                     !text.contains("FAILED") &&
                     !text.contains("not found") &&
-                    !text.contains("not installed")
+                    !text.contains("not installed") &&
+                    !text.contains("no transaction codes")
             }
 
-        /** `addClient` 的安装状态：`ok` / `MISSING` / `FAILED`… */
-        val addClientStatus: String? get() = hookStatus("addClient")
+        /** 事务层 `Stub#onTransact` 的安装状态；成功时是 `Stub#onTransact ok(2)` */
+        val txnStatus: String? get() = hookStatus("txn")
 
-        /** `getEnabledAccessibilityServiceList` 的安装状态 */
-        val serviceListStatus: String? get() = hookStatus("getEnabledAccessibilityServiceList")
+        /** 设置读取层 `SettingsProvider#call` 的安装状态 */
+        val settingsStatus: String? get() = hookStatus("settings")
 
-        /** `Transport#call` 的安装状态；成功时是 `call(...)` 而不是 `ok` */
-        val transportStatus: String? get() = hookStatus("Transport")
+        /** 诊断探针 `AMS#dump` 的安装状态 */
+        val dumpStatus: String? get() = hookStatus("dump")
 
         /**
-         * 从 `hook` 字符串里取出某个方法的安装状态。
+         * 从 `hook` 字符串里取出某一层的安装状态。
          *
-         * 原始格式是 `accessibility=addClient:ok,getEnabledAccessibilityServiceList:ok;transport=Transport:call(...)`。
-         * Transport 那一段的方法签名本身带逗号（`call(AttributionSource,String,...)`），
-         * 不能按逗号切，只能单独按 `;` 截到结尾。
+         * 原始格式是分号分隔的 `key=value` 段
+         * （`accessibility=…;txn=…;settings=…;dump=…[;runtimeAms=…]`），
+         * 段值里没有分号，截到下一段即可。
          */
-        private fun hookStatus(name: String): String? {
+        private fun hookStatus(key: String): String? {
             val text = hook ?: return null
-            val pattern = if (name == "Transport") {
-                Regex("Transport:\\s*([^;]+)")
-            } else {
-                Regex(Regex.escape(name) + ":\\s*([^,;]+)")
-            }
-            return pattern.find(text)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
+            return Regex(Regex.escape(key) + "=([^;]+)")
+                .find(text)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
         }
     }
 

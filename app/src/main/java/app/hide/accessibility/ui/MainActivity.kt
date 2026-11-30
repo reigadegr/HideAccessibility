@@ -262,7 +262,7 @@ class MainActivity : BaseActivity() {
         // 在切语言后可能还是旧配置，而标题必须立刻跟上。
         val app = applicationContext
         // 探针回答是"system_server 里到底有没有在拦"的唯一直接证据：
-        // 它能回答，说明 Transport#call hook 正在跑；没有回答，说明模块没被加载进
+        // 它能回答，说明 SettingsProvider#call hook 正在跑；没有回答，说明模块没被加载进
         // system_server（或 hook 没装上）——这与"App 能不能连上框架服务"是两条独立链路。
         val probe = Activation.probeReport(this)
         lastProbe = probe
@@ -383,18 +383,18 @@ class MainActivity : BaseActivity() {
             val divider = "\n$DIVIDER\n"
 
             // 第 1 段：三个 hook 拆成三行，每行都带上"这个 hook 是干嘛的"，
-            // 这样用户不必知道 addClient 是什么方法，也能判断是哪一层没装上。
+            // 这样用户不必知道 onTransact 是什么方法，也能判断是哪一层没装上。
             var hookLines = 0
-            probe.addClientStatus?.let {
-                append(app.getString(R.string.probe_hook_add_client, hookStatusText(it))).append('\n')
+            probe.txnStatus?.let {
+                append(app.getString(R.string.probe_hook_txn, hookStatusText(it))).append('\n')
                 hookLines++
             }
-            probe.serviceListStatus?.let {
-                append(app.getString(R.string.probe_hook_service_list, hookStatusText(it))).append('\n')
+            probe.settingsStatus?.let {
+                append(app.getString(R.string.probe_hook_settings, hookStatusText(it))).append('\n')
                 hookLines++
             }
-            probe.transportStatus?.let {
-                append(app.getString(R.string.probe_hook_transport, hookStatusText(it))).append('\n')
+            probe.dumpStatus?.let {
+                append(app.getString(R.string.probe_hook_dump, hookStatusText(it))).append('\n')
                 hookLines++
             }
 
@@ -433,16 +433,21 @@ class MainActivity : BaseActivity() {
         }
     }
 
-    /** 把 hook 的原始状态值翻成界面语言；Transport 成功时是 `call(...)`，同样算"已装上" */
+    /**
+     * 把 hook 的原始状态值翻成界面语言。
+     *
+     * 现行值集：`ok` / `Stub#onTransact ok(2)` / `SettingsProvider#call ok`、
+     * `Stub: class not found` / `no class`、`…MISSING`、`Stub: no transaction codes`、`…FAILED`。
+     */
     private fun hookStatusText(status: String): String {
         val app = applicationContext
         return when {
-            status == "ok" -> app.getString(R.string.hook_status_ok)
-            status.startsWith("call(") -> app.getString(R.string.hook_status_ok)
-            status.contains("MISSING") -> app.getString(R.string.hook_status_missing)
+            status.contains("ok") -> app.getString(R.string.hook_status_ok)
+            status.contains("MISSING") || status.contains("no transaction codes") ->
+                app.getString(R.string.hook_status_missing)
             status.contains("FAILED") -> app.getString(R.string.hook_status_failed)
-            status.contains("not found") -> app.getString(R.string.hook_status_class_missing)
-            status.contains("not installed") -> app.getString(R.string.hook_status_failed)
+            status.contains("not found") || status.contains("no class") ->
+                app.getString(R.string.hook_status_class_missing)
             else -> status
         }
     }

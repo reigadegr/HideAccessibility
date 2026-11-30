@@ -214,11 +214,15 @@ object PackageNames {
     }.onFailure { lastError = "resolveFromServiceManager: $it" }.getOrNull()
 
     private fun resolveHolder(className: String): Any? {
-        val holder = runCatching {
+        val result = runCatching {
             Class.forName(className).getMethod("getPackageManager").invoke(null)
-        }.onFailure { lastError = "resolveHolder($className): $it" }.getOrNull()
-        // 早启动阶段 getPackageManager() 可能返回 null（PMS 还没就绪），这也算失败原因
-        if (holder == null) lastError = "resolveHolder($className): returned null"
+        }
+        val holder = result.getOrNull()
+        // 失败原因只有一次写入的机会：反射抛了异常就记异常，正常返回 null
+        // （早启动阶段 PMS 还没就绪）就记 "returned null"，两者都要能落到日志里
+        if (holder == null) {
+            lastError = "resolveHolder($className): ${result.exceptionOrNull() ?: "returned null"}"
+        }
         return holder
     }
 

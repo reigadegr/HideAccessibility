@@ -31,9 +31,9 @@ import app.hide.accessibility.data.ConfigStore
  *
  * 入口类名写在 `META-INF/xposed/java_init.list`，框架在**每个被注入的进程**都会 new 一个实例。
  *
- * 本模块只注入系统框架（作用域 = `system`，见 `META-INF/xposed/scope.list`），
- * 因为要改的是 `AccessibilityManagerService` 和 `SettingsProvider` 的 `ContentProvider.Transport`
- * ——两者都活在 system_server 里。
+ * 本模块只注入系统框架（作用域 = `system` + 模块自身，见 `META-INF/xposed/scope.list`）：
+ * 要 hook 的 `IAccessibilityManager$Stub#onTransact` 和 `SettingsProvider#call` 都活在
+ * system_server 里；模块自身进作用域是为了进程内自测（见 [selfTest]）。
  *
  * 生命周期用 [onSystemServerStarting] 而不是 [onPackageLoaded]：
  * 前者在 system_server 里 `ActivityThread.systemMain()` **之前**触发，此时 framework 类都能加载，

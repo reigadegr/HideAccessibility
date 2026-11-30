@@ -34,16 +34,20 @@ import java.util.concurrent.atomic.AtomicInteger
 /**
  * 真正做拦截的地方：system_server 进程内的 framework hook。
  *
- * 拦截点只有三个——都是"应用自己去问系统：我这儿开了无障碍吗？"的入口：
+ * 生效的拦截点只有两个——都是"应用自己去问系统：我这儿开了无障碍吗？"的入口：
  *
- *  1. `AccessibilityManagerService#addClient(IAccessibilityManagerClient, int)`
- *     应用进程第一次用 `AccessibilityManager` 时会注册一个 client，拿到的 long 是
- *     "你该看到的状态位掩码"。返回 0 等于告诉它：无障碍没开、也没有服务在跑。
- *  2. `AccessibilityManagerService#getEnabledAccessibilityServiceList(int, int)`
- *     直接返回空列表。
- *  3. `ContentProvider$Transport#call(..., "settings", "GET_secure", key, ...)`
- *     应用通过 `Settings.Secure.getString(ENABLED_ACCESSIBILITY_SERVICES/ACCESSIBILITY_ENABLED)`
- *     读设置时，把返回值改掉（只对 `_secure` 命名空间、只对这两个 key、只对被隐藏的调用方）。
+ *  1. `IAccessibilityManager$Stub#onTransact`（事务层，所有无障碍 binder 调用的必经入口）：
+ *     应用进程第一次用 `AccessibilityManager` 时会经 `addClient` 注册 client，拿到的 long 是
+ *     "你该看到的状态位掩码"——应答 0L 等于告诉它无障碍没开、也没有服务在跑，而且注册不上
+ *     client 也就收不到后续把真实状态推回来的 setState；`getEnabledAccessibilityServiceList`
+ *     则应答空列表。不挂 `AccessibilityManagerService#addClient` 那样的方法级 hook：
+ *     实测被 AOT 内联进 onTransact 永不触发，为了让它可触发要把 AMS 整类反优化
+ *     （见 [hookAccessibilityTransactions]）。
+ *  2. `SettingsProvider#call("GET_secure", key, ...)`（设置读取层）：应用通过
+ *     `Settings.Secure.getString(ENABLED_ACCESSIBILITY_SERVICES/ACCESSIBILITY_ENABLED)`
+ *     读设置时，把返回值改掉（只对这两个 key、只对被隐藏的调用方）。
+ *
+ * 另有一个只打日志的诊断探针：`AccessibilityManagerService#dump`（见 [hookDumpProbe]）。
  *
  * 判断"是否隐藏"一律看 `Binder.getCallingUid()` 对应的包名 —— 也就是"谁在问，就只对谁返回虚假状态"，
  * 系统自己的无障碍服务、其他未被勾选的应用完全不受影响。
@@ -85,11 +89,6 @@ class FrameworkHooks(
         val txn = hookAccessibilityTransactions()
         val probe = hookDumpProbe()
 
-        // 关键诊断：如果这里解析到的类不是 system_server 真正在用的那一份
-        // （classloader 不同 = 两份类），hook 会挂在没人执行的副本上，
-        // 表现就是"注册成功但永不触发"。
-        logLoader(findClass("android.content.ContentProvider\$Transport"))
-
         val note = "accessibility=$a11y\ntxn=$txn\ndump=$probe"
         installedNote = note.replace('\n', ';')
         return note
@@ -119,6 +118,14 @@ class FrameworkHooks(
      * 早于这个时点 `Class.forName` 可能解析到另一份类，hook 会挂在没人用的那份上。
      */
     fun installSettingsProvider(classLoader: ClassLoader): String {
+        val note = tryInstallSettingsProvider(classLoader)
+        // 这一层是开机后在 onPackageLoaded 里补挂的，install() 的安装结果里还没有它。
+        // 也记进 installedNote：探针会把它回传给模块界面，root 都不用开 logcat。
+        installedNote = "$installedNote;settings=$note"
+        return note
+    }
+
+    private fun tryInstallSettingsProvider(classLoader: ClassLoader): String {
         val clazz = runCatching { Class.forName(SETTINGS_PROVIDER_CLASS, false, classLoader) }.getOrNull()
         if (clazz == null) {
             ModuleLog.e(tag, "SettingsProvider not found; settings hook NOT installed")
@@ -509,8 +516,8 @@ class FrameworkHooks(
             // 挂在方法上的 hook 于是"注册成功、日志正常、就是不触发"。
             // `deoptimize` 把这段已编译代码退回解释执行，钩子才重新可见。
             //
-            // 这个项目恰恰全是 system_server 里的热点方法（addClient、Transport#call 都是
-            // 每次调用都要走的高频入口），所以这一步不是优化，是生效前提。
+            // 这个项目挂的恰恰是 system_server 里的热点方法（Stub#onTransact、
+            // SettingsProvider#call 都是每次调用都要走的高频入口），所以这一步不是优化，是生效前提。
             val deoptimized = runCatching { module.deoptimize(executable) }
                 .onFailure { ModuleLog.w(tag, "deoptimize ${signatureOf(executable)} failed: ${it.message}") }
                 .getOrDefault(false)
@@ -544,8 +551,6 @@ class FrameworkHooks(
 
     private fun signatureOf(executable: Executable): String =
         executable.name + "(" + executable.parameterTypes.joinToString(",") { it.simpleName } + ")"
-
-    private fun isInt(type: Class<*>): Boolean = type == Int::class.javaPrimitiveType || type == Integer::class.java
 
     /** 预算式心跳：前 N 次返回 true，之后恒 false（不引入原子写以外的开销） */
     private fun bump(counter: AtomicInteger): Boolean =
