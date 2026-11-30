@@ -274,28 +274,32 @@ class FrameworkHooks(
         val all = transactionCodes(stub)
         ModuleLog.i(tag, "a11y transaction codes: " + all.entries.joinToString { "${it.value}->${it.key}" })
 
-        // code -> 应答里的结果是 long（addClient）还是空列表（两个 list 接口）
-        val codes = LinkedHashMap<Int, Boolean>()
-        fun put(name: String, returnsLong: Boolean) {
+        // 目标事务号，-1 = 没读到（AIDL 事务号恒为正，-1 不可能与真实值撞上）。
+        // 存两个 Int 而不是 Map<Int, Boolean>：hook 体先进于**每次**无障碍 binder 调用
+        // （事件上报也走同一个 onTransact），两次 int 比对比装箱后查表便宜。
+        fun codeOf(name: String): Int {
             val code = all[name]
-            if (code == null) {
-                ModuleLog.w(tag, "no TRANSACTION_$name in $A11Y_STUB_CLASS")
-            } else {
-                codes[code] = returnsLong
-            }
+            if (code == null) ModuleLog.w(tag, "no TRANSACTION_$name in $A11Y_STUB_CLASS")
+            return code ?: -1
         }
-        put("addClient", true)
-        put("getEnabledAccessibilityServiceList", false)
+        val addClientCode = codeOf("addClient")
+        val enabledListCode = codeOf("getEnabledAccessibilityServiceList")
         // `getInstalledAccessibilityServiceList` 不在这里截断：它返回的是 ParceledListSlice，
         // 写个 0 等于给调用方一个 null，应用侧 `slice.getList()` 会直接 NPE。
-        // 而且"已安装"与"已启用"是两件事——实测把 Scene 的服务停用（包仍装着）后
+        // 而且"已安装"与"已启用"是两回事——实测把 Scene 的服务停用（包仍装着）后
         // Luna 就判定为可信环境，说明它看的是启用态，不是安装态。
-        if (codes.isEmpty()) return "Stub: no transaction codes"
+        val activeCodes = listOf(addClientCode, enabledListCode).count { it >= 0 }
+        if (activeCodes == 0) return "Stub: no transaction codes"
 
         val ok = hookExecutable(onTransact) { chain ->
-            val code = chain.args.getOrNull(0) as? Int
-            val returnsLong = code?.let { codes[it] }
-            if (code == null || returnsLong == null) return@hookExecutable chain.proceed()
+            // 每次无障碍 binder 事务都会先进这里；绝大多数（事件上报等）不是目标，
+            // 放行路径的全部开销就是：一次数组下标 + 两次 int 比较。
+            val code = chain.getArg(0) as? Int ?: return@hookExecutable chain.proceed()
+            val returnsLong = when (code) {
+                addClientCode -> true
+                enabledListCode -> false
+                else -> return@hookExecutable chain.proceed()
+            }
 
             val caller = blockedCallerOrNull()
             if (bump(txnBudget)) {
@@ -306,8 +310,7 @@ class FrameworkHooks(
             }
             if (caller == null) return@hookExecutable chain.proceed()
 
-            val reply = chain.args.getOrNull(2) as? Parcel
-            if (reply == null) return@hookExecutable chain.proceed()
+            val reply = chain.getArg(2) as? Parcel ?: return@hookExecutable chain.proceed()
 
             // 不调用 AMS，直接写一份"什么都没有"的应答。
             // AIDL 应答格式：writeNoException() 先写一个 int 0，然后才是结果本身。
@@ -321,7 +324,7 @@ class FrameworkHooks(
             Diagnostics.reportFirstHit(caller, "a11y.onTransact($code)")
             true
         }
-        return if (ok) "Stub#onTransact ok(${codes.size})" else "Stub#onTransact FAILED"
+        return if (ok) "Stub#onTransact ok($activeCodes)" else "Stub#onTransact FAILED"
     }
 
     /**
@@ -376,9 +379,9 @@ class FrameworkHooks(
         // 顺手在这里补挂 AMS 那侧——开机早期拿不到真正的 AMS 类，只能等到现在。
         runCatching { ensureAmsHooksFromRuntime() }
 
-        val args = chain.args
-        val method = args.getOrNull(0) as? String
-        val arg = args.getOrNull(1) as? String
+        // getArg 而不是 args：不用先把参数数组物化成 List（这个 hook 每秒被全系统调用）
+        val method = chain.getArg(0) as? String
+        val arg = chain.getArg(1) as? String
         if (bump(providerBudget)) {
             ModuleLog.i(tag, "SettingsProvider#call entered: method=$method arg=$arg")
         }
@@ -552,9 +555,17 @@ class FrameworkHooks(
     private fun signatureOf(executable: Executable): String =
         executable.name + "(" + executable.parameterTypes.joinToString(",") { it.simpleName } + ")"
 
-    /** 预算式心跳：前 N 次返回 true，之后恒 false（不引入原子写以外的开销） */
-    private fun bump(counter: AtomicInteger): Boolean =
-        counter.getAndUpdate { if (it > 0) it - 1 else it } > 0
+    /**
+     * 预算式心跳：前 N 次返回 true，之后恒 false。
+     *
+     * 预算耗尽后先做一次 volatile 读就返回——`getAndUpdate` 是 CAS 循环外加一次 lambda，
+     * 而这个调用挂在每次 hook 都会走到的路径上（`providerBudget` 所在的
+     * `SettingsProvider#call` 每秒被全系统调几十上百次），不该为注定不递减的原子减付钱。
+     */
+    private fun bump(counter: AtomicInteger): Boolean {
+        if (counter.get() == 0) return false
+        return counter.getAndUpdate { if (it > 0) it - 1 else it } > 0
+    }
 
     /**
      * 命中日志的节流器。
